@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#0b0f14">
+<title>Explored (roads test)</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  html, body { height: 100%; margin: 0; background: #0b0f14; color: #d8e6df; font: 13px -apple-system, system-ui, sans-serif; }
+  #map { position: absolute; inset: 0; background: #0b0f14; }
+  #cells, #roads, #places, #me { position: absolute; left: 0; top: 0; pointer-events: none; }
+  #cells { z-index: 401; }
+  #roads { z-index: 402; }
+  #places { z-index: 403; }
+  #me { z-index: 404; }
+  .chip { position: absolute; z-index: 1000; background: rgba(15,20,27,.86); border: 1px solid rgba(120,200,150,.25);
+          border-radius: 10px; padding: 7px 10px; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+  #stats { left: calc(env(safe-area-inset-left) + 10px); top: calc(env(safe-area-inset-top) + 10px); max-width: 70vw; }
+  #btns { right: calc(env(safe-area-inset-right) + 10px); top: calc(env(safe-area-inset-top) + 10px); display: flex; flex-direction: column; gap: 6px; padding: 6px; }
+  button { background: #16202a; color: #d8e6df; border: 1px solid rgba(120,200,150,.3); border-radius: 8px; padding: 9px 12px; font: inherit; min-width: 74px; }
+  button.on { background: #1f4a35; border-color: #5ccf8a; }
+  .leaflet-control-attribution { font-size: 9px; }
+  #map.base-dark .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(.82) contrast(.9) saturate(.55); }
+  #map.base-none .leaflet-tile-pane { display: none; }
+</style>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+</head>
+<body>
+<div id="map"></div>
+<canvas id="cells"></canvas>
+<canvas id="roads"></canvas>
+<canvas id="places"></canvas>
+<canvas id="me"></canvas>
+<div id="stats" class="chip">Loading...</div>
+<div id="btns" class="chip">
+  <button id="bLoc">Locate</button>
+  <button id="bMode">Green</button>
+  <button id="bLayer">Roads</button>
+  <button id="bPlaces" style="display:none">Places</button>
+  <button id="bPmin" style="display:none">Stay 10m+</button>
+  <button id="bAlpha">Line 70%</button>
+  <button id="bBase">Dark</button>
+  <button id="bFit">Fit all</button>
+</div>
+<script>
+(function () {
+  "use strict";
+  var LEVEL = 20, N = Math.pow(2, LEVEL), SHIFT = 1048576;
+  var statsEl = document.getElementById("stats");
+  var cCells = document.getElementById("cells"), xCells = cCells.getContext("2d");
+  var cRoads = document.getElementById("roads"), xRoads = cRoads.getContext("2d");
+  var cPlaces = document.getElementById("places"), xPlaces = cPlaces.getContext("2d");
+  var cMe = document.getElementById("me"), xMe = cMe.getContext("2d");
+  var places = null, shown = [], showPlaces = true;
+  var pmins = [10, 15, 20, 30, 60, 120], pminIdx = 0;
+  var cells = null, levels = {}, meta = null, me = null;
+  var roads = null;       // {n, mx, my (Float64 per point), off (Uint32 per poly), cnt, bb (Float64 x4 per poly)}
+  var mode = "green";
+  var layers = ["roads", "cells", "both"], layerIdx = 0;
+  var alphas = [1, 0.7, 0.5, 0.35], alphaIdx = 1;
+
+  function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
+  if (store("ex_mode") === "fog") { mode = "fog"; document.getElementById("bMode").textContent = "Fog"; }
+  var sa = parseFloat(store("ex_alpha")); if (alphas.indexOf(sa) >= 0) alphaIdx = alphas.indexOf(sa);
+  function alphaLabel() { document.getElementById("bAlpha").textContent = "Line " + Math.round(alphas[alphaIdx] * 100) + "%"; }
+  alphaLabel();
+  if (store("ex_places") === "off") showPlaces = false;
+  var sp = parseInt(store("ex_pmin"), 10); if (pmins.indexOf(sp) >= 0) pminIdx = pmins.indexOf(sp);
+  var sl = store("ex_layer"); if (sl && layers.indexOf(sl) >= 0) layerIdx = layers.indexOf(sl);
+  function layerLabel() { document.getElementById("bLayer").textContent = layers[layerIdx] === "roads" ? "Roads" : layers[layerIdx] === "cells" ? "Cells" : "Both"; }
+  layerLabel();
+
+  var map = L.map("map", { zoomControl: false, zoomSnap: 1, minZoom: 3, maxZoom: 19, attributionControl: true });
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" }).addTo(map);
+  var bases = ["dark", "light", "none"], baseIdx = Math.max(0, bases.indexOf(store("ex_base") || "dark"));
+  function applyBase() {
+    document.getElementById("map").className = "base-" + bases[baseIdx];
+    document.getElementById("bBase").textContent = bases[baseIdx] === "dark" ? "Dark" : bases[baseIdx] === "light" ? "Light" : "No map";
+  }
+  applyBase();
+  document.getElementById("bBase").addEventListener("click", function () { baseIdx = (baseIdx + 1) % bases.length; store("ex_base", bases[baseIdx]); applyBase(); });
+  map.setView([39.5, -98.35], 4);
+
+  function getLevel(k) {
+    if (levels[k]) return levels[k];
+    var n = cells.xs.length, keys = new Float64Array(n);
+    for (var i = 0; i < n; i++) keys[i] = (cells.xs[i] >>> k) * SHIFT + (cells.ys[i] >>> k);
+    keys.sort();
+    var out = new Float64Array(n), m = 0, prev = -1;
+    for (var j = 0; j < n; j++) { if (keys[j] !== prev) { out[m++] = keys[j]; prev = keys[j]; } }
+    levels[k] = out.subarray(0, m);
+    return levels[k];
+  }
+  function lowerBound(arr, v) { var lo = 0, hi = arr.length; while (lo < hi) { var mid = (lo + hi) >>> 1; if (arr[mid] < v) lo = mid + 1; else hi = mid; } return lo; }
+
+  var pending = false;
+  function schedule() { if (!pending) { pending = true; requestAnimationFrame(function () { pending = false; draw(); }); } }
+
+  function sizeCanvas(c, size, dpr) {
+    if (c.width !== Math.round(size.x * dpr) || c.height !== Math.round(size.y * dpr)) {
+      c.width = Math.round(size.x * dpr); c.height = Math.round(size.y * dpr);
+      c.style.width = size.x + "px"; c.style.height = size.y + "px";
+    }
+  }
+
+  function drawCells(size, dpr, z, ox, oy, b) {
+    var x = xCells; x.setTransform(dpr, 0, 0, dpr, 0, 0); x.clearRect(0, 0, size.x, size.y);
+    if (!cells || !cells.xs.length) return;
+    var scale = 256 * Math.pow(2, z - LEVEL), k = Math.max(0, Math.ceil(13.6 - z)), csz = scale * Math.pow(2, k);
+    var keys = getLevel(k);
+    var x0 = Math.floor(ox / csz) - 1, x1 = Math.ceil(b.max.x / csz) + 1, y0 = Math.floor(oy / csz) - 1, y1 = Math.ceil(b.max.y / csz) + 1;
+    var i = lowerBound(keys, Math.max(0, x0) * SHIFT), end = lowerBound(keys, (x1 + 1) * SHIFT), w = Math.ceil(csz) + 1;
+    x.fillStyle = "rgba(240,170,60,0.55)";            // amber so the old cell layer is easy to tell from roads
+    for (; i < end; i++) {
+      var key = keys[i], ax = Math.floor(key / SHIFT), ay = key - ax * SHIFT;
+      if (ay < y0 || ay > y1) continue;
+      x.fillRect(Math.floor(ax * csz - ox), Math.floor(ay * csz - oy), w, w);
+    }
+  }
+
+  function drawRoads(size, dpr, z, ox, oy) {
+    var x = xRoads; x.setTransform(dpr, 0, 0, dpr, 0, 0); x.clearRect(0, 0, size.x, size.y);
+    if (!roads) return;
+    var world = 256 * Math.pow(2, z);
+    var lw = Math.max(1.4, Math.min(7, 1.4 + (z - 8) * 0.75));
+    var fog = mode === "fog";
+    if (fog) { x.fillStyle = "rgba(6,9,13,0.80)"; x.fillRect(0, 0, size.x, size.y); x.globalCompositeOperation = "destination-out"; x.strokeStyle = "#000"; lw *= 1.6; }
+    else { x.strokeStyle = "rgba(92,207,138," + alphas[alphaIdx] + ")"; }
+    x.lineWidth = lw; x.lineCap = "round"; x.lineJoin = "round";
+    var minx = ox / world - 0.002, maxx = (ox + size.x) / world + 0.002, miny = oy / world - 0.002, maxy = (oy + size.y) / world + 0.002;
+    var mx = roads.mx, my = roads.my, bb = roads.bb, off = roads.off, cnt = roads.cnt, np = roads.n;
+    x.beginPath();
+    for (var p = 0; p < np; p++) {
+      var q = p * 4;
+      if (bb[q + 2] < minx || bb[q] > maxx || bb[q + 3] < miny || bb[q + 1] > maxy) continue;
+      var s = off[p], e = s + cnt[p];
+      var lx = mx[s] * world - ox, ly = my[s] * world - oy;
+      x.moveTo(lx, ly);
+      var drew = false;
+      for (var i = s + 1; i < e; i++) {
+        var px = mx[i] * world - ox, py = my[i] * world - oy;
+        if (i < e - 1 && Math.abs(px - lx) < 1.2 && Math.abs(py - ly) < 1.2) continue;
+        x.lineTo(px, py); lx = px; ly = py; drew = true;
+      }
+      if (!drew) x.lineTo(lx + 0.01, ly);
+    }
+    x.stroke();
+    x.globalCompositeOperation = "source-over";
+  }
+
+  function draw() {
+    var size = map.getSize(), dpr = window.devicePixelRatio || 1;
+    sizeCanvas(cCells, size, dpr); sizeCanvas(cRoads, size, dpr); sizeCanvas(cPlaces, size, dpr); sizeCanvas(cMe, size, dpr);
+    var z = map.getZoom(), b = map.getPixelBounds(), ox = b.min.x, oy = b.min.y;
+    var L_ = layers[layerIdx];
+    if (L_ === "cells" || L_ === "both") drawCells(size, dpr, z, ox, oy, b); else { xCells.setTransform(1, 0, 0, 1, 0, 0); xCells.clearRect(0, 0, cCells.width, cCells.height); }
+    if (L_ === "roads" || L_ === "both") drawRoads(size, dpr, z, ox, oy); else { xRoads.setTransform(1, 0, 0, 1, 0, 0); xRoads.clearRect(0, 0, cRoads.width, cRoads.height); }
+    drawPlaces(size, dpr);
+    xMe.setTransform(dpr, 0, 0, dpr, 0, 0); xMe.clearRect(0, 0, size.x, size.y);
+    if (me) {
+      var p = map.latLngToContainerPoint([me.lat, me.lon]);
+      var r = Math.max(5, Math.min(80, me.acc / (156543.03 * Math.cos(me.lat * Math.PI / 180) / Math.pow(2, z))));
+      xMe.beginPath(); xMe.arc(p.x, p.y, r, 0, 6.2832); xMe.fillStyle = "rgba(60,130,255,0.18)"; xMe.fill();
+      xMe.beginPath(); xMe.arc(p.x, p.y, 7, 0, 6.2832); xMe.fillStyle = "#3b82f6"; xMe.fill();
+      xMe.lineWidth = 2.5; xMe.strokeStyle = "#fff"; xMe.stroke();
+    }
+  }
+  function placeRadius(pl) { return Math.max(4, Math.min(12, 3.5 + 1.6 * Math.log(1 + pl[3] / 3600) / Math.LN2)); }
+  function drawPlaces(size, dpr) {
+    var x = xPlaces; x.setTransform(dpr, 0, 0, dpr, 0, 0); x.clearRect(0, 0, size.x, size.y);
+    if (!shown.length || !showPlaces) return;
+    x.lineWidth = 1.5; x.strokeStyle = "rgba(20,10,35,0.9)"; x.fillStyle = "rgba(190,110,255,0.88)";
+    var bb = map.getBounds().pad(0.05), s = bb.getSouth(), n = bb.getNorth(), w = bb.getWest(), e = bb.getEast();
+    for (var i = 0; i < shown.length; i++) {
+      var pl = shown[i];
+      if (pl[0] < s || pl[0] > n || pl[1] < w || pl[1] > e) continue;
+      var q = map.latLngToContainerPoint([pl[0], pl[1]]);
+      x.beginPath(); x.arc(q.x, q.y, placeRadius(pl), 0, 6.2832); x.fill(); x.stroke();
+    }
+  }
+  function fmtDur(sec) {
+    var m = Math.round(sec / 60);
+    if (m < 90) return m + " min";
+    var h = sec / 3600;
+    return (h < 10 ? h.toFixed(1) : Math.round(h)) + " h";
+  }
+  function fmtDate(t) { return new Date(t * 1000).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }); }
+  map.on("click", function (ev) {
+    if (!shown.length || !showPlaces) return;
+    var c = ev.containerPoint, best = null, bd = 1e9;
+    for (var i = 0; i < shown.length; i++) {
+      var pl = shown[i], q = map.latLngToContainerPoint([pl[0], pl[1]]);
+      var d = Math.hypot(q.x - c.x, q.y - c.y);
+      if (d < bd && d <= placeRadius(pl) + 8) { bd = d; best = pl; }
+    }
+    if (!best) return;
+    var txt = "<b>" + best[2] + (best[2] === 1 ? " visit" : " visits") + "</b><br>time here: " + fmtDur(best[3]) +
+      "<br>longest stay: " + fmtDur(best[4]) + "<br>first: " + fmtDate(best[5]) + "<br>last: " + fmtDate(best[6]);
+    L.popup({ closeButton: false, offset: [0, -6] }).setLatLng([best[0], best[1]]).setContent(txt).openOn(map);
+  });
+  function applyPmin() {
+    var T = pmins[pminIdx] * 60, DAY = 86400;
+    shown = [];
+    if (places) for (var i = 0; i < places.length; i++) {
+      var pl = places[i], vs = pl[2], n = 0, tot = 0, lng = 0, first = 1e12, last = 0;
+      for (var j = 0; j < vs.length; j++) {
+        var d = vs[j][1] - vs[j][0];
+        if (d < T) continue;
+        n++; tot += Math.min(d, DAY); if (d > lng) lng = d;
+        if (vs[j][0] < first) first = vs[j][0];
+        if (vs[j][1] > last) last = vs[j][1];
+      }
+      if (n) shown.push([pl[0], pl[1], n, tot, Math.min(lng, DAY), first, last]);
+    }
+    var b = document.getElementById("bPmin");
+    b.textContent = "Stay " + pmins[pminIdx] + "m+ (" + shown.length + ")";
+  }
+  document.getElementById("bPmin").onclick = function () {
+    pminIdx = (pminIdx + 1) % pmins.length; store("ex_pmin", String(pmins[pminIdx]));
+    var o = document.querySelector(".leaflet-popup"); if (o) map.closePopup();
+    applyPmin(); schedule();
+  };
+  function setPlacesBtn() {
+    var b = document.getElementById("bPlaces");
+    b.className = showPlaces ? "on" : "";
+    b.textContent = showPlaces ? "Places" : "Places off";
+  }
+  document.getElementById("bPlaces").onclick = function () { showPlaces = !showPlaces; store("ex_places", showPlaces ? "on" : "off"); setPlacesBtn(); schedule(); };
+  function loadPlaces() {
+    if (!meta || !meta.places) return;
+    fetch("places.json?v=" + encodeURIComponent(meta.updated), { cache: "no-store" })
+      .then(function (r) { if (!r.ok) throw new Error("places.json " + r.status); return r.json(); })
+      .then(function (j) {
+        places = (j.v === 2 ? j.p : []) || [];
+        if (places.length) {
+          document.getElementById("bPlaces").style.display = ""; document.getElementById("bPmin").style.display = "";
+          setPlacesBtn(); applyPmin(); schedule();
+        }
+      }).catch(function () {});
+  }
+
+  map.on("move zoom resize viewreset", schedule);
+  window.addEventListener("resize", function () { map.invalidateSize(); schedule(); });
+
+  function setStats(t) { statsEl.textContent = t; }
+  function fitAll() { if (meta && meta.bbox) map.fitBounds([[meta.bbox[1], meta.bbox[0]], [meta.bbox[3], meta.bbox[2]]], { padding: [30, 30] }); }
+  document.getElementById("bFit").onclick = fitAll;
+  document.getElementById("bMode").onclick = function () { mode = mode === "green" ? "fog" : "green"; this.textContent = mode === "fog" ? "Fog" : "Green"; store("ex_mode", mode); schedule(); };
+  document.getElementById("bLayer").onclick = function () {
+    do { layerIdx = (layerIdx + 1) % layers.length; } while (layers[layerIdx] !== "roads" && !(cells));
+    store("ex_layer", layers[layerIdx]); layerLabel(); schedule();
+  };
+  document.getElementById("bAlpha").onclick = function () { alphaIdx = (alphaIdx + 1) % alphas.length; store("ex_alpha", String(alphas[alphaIdx])); alphaLabel(); schedule(); };
+  var watching = false;
+  document.getElementById("bLoc").onclick = function () {
+    var btn = this;
+    if (!navigator.geolocation) { setStats("Location is not available in this browser."); return; }
+    if (watching) { map.setView([me.lat, me.lon], Math.max(map.getZoom(), 15)); return; }
+    watching = true; btn.className = "on";
+    var first = true;
+    navigator.geolocation.watchPosition(function (pos) {
+      me = { lat: pos.coords.latitude, lon: pos.coords.longitude, acc: pos.coords.accuracy || 20 };
+      if (first) { first = false; map.setView([me.lat, me.lon], Math.max(map.getZoom(), 15)); }
+      schedule();
+    }, function (err) { watching = false; btn.className = ""; setStats("Location failed: " + err.message); },
+    { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 });
+  };
+
+  function decodeRoads(buf) {
+    var dv = new DataView(buf);
+    if (dv.getUint8(0) !== 82 || dv.getUint8(1) !== 68 || dv.getUint8(2) !== 83) throw new Error("roads.bin has an unknown format");
+    var np = dv.getUint32(4, true), nd = dv.getUint32(8, true);
+    var starts = new Int32Array(buf.slice(16, 16 + np * 8));
+    var cnt = new Uint32Array(buf.slice(16 + np * 8, 16 + np * 12));
+    var del = new Int16Array(buf.slice(16 + np * 12, 16 + np * 12 + nd * 4));
+    var total = 0; for (var i = 0; i < np; i++) total += cnt[i];
+    var mx = new Float64Array(total), my = new Float64Array(total), off = new Uint32Array(np), bb = new Float64Array(np * 4);
+    var o = 0, d = 0, RAD = Math.PI / 180;
+    for (var p = 0; p < np; p++) {
+      var la = starts[2 * p], lo = starts[2 * p + 1];
+      off[p] = o;
+      var x0 = 9, y0 = 9, x1 = -9, y1 = -9;
+      for (var j = 0; j < cnt[p]; j++) {
+        if (j > 0) { la += del[d++]; lo += del[d++]; }
+        var lat = la * 1e-6, lon = lo * 1e-6;
+        var X = (lon + 180) / 360, s = Math.sin(lat * RAD), Y = 0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI);
+        mx[o] = X; my[o] = Y; o++;
+        if (X < x0) x0 = X; if (X > x1) x1 = X; if (Y < y0) y0 = Y; if (Y > y1) y1 = Y;
+      }
+      bb[4 * p] = x0; bb[4 * p + 1] = y0; bb[4 * p + 2] = x1; bb[4 * p + 3] = y1;
+    }
+    return { n: np, mx: mx, my: my, off: off, cnt: cnt, bb: bb };
+  }
+
+  function load() {
+    fetch("meta.json", { cache: "no-store" }).then(function (r) { if (!r.ok) throw new Error("meta.json " + r.status); return r.json(); })
+    .then(function (m) { meta = m; return fetch("roads.bin?v=" + encodeURIComponent(m.updated), { cache: "no-store" }); })
+    .then(function (r) { if (!r.ok) throw new Error("roads.bin " + r.status); return r.arrayBuffer(); })
+    .then(function (buf) {
+      roads = decodeRoads(buf);
+      loadPlaces();
+      setStats(meta.km.toLocaleString() + " km of road, " + meta.segments.toLocaleString() + " segments, " + meta.files + " files, updated " + meta.updated);
+      var saved = store("ex_view_r"), done = false;
+      if (saved) { try { var v = JSON.parse(saved); map.setView([v.lat, v.lon], v.z); done = true; } catch (e) {} }
+      if (!done) { if (meta.last) map.setView(meta.last, 12); else fitAll(); }
+      schedule();
+      if (!meta.cells) return null;
+      return fetch("cells.bin", { cache: "force-cache" }).then(function (r) { return r.ok ? r.arrayBuffer() : null; });
+    }).then(function (buf) {
+      if (!buf) return;
+      var all = new Uint32Array(buf), n = all.length >> 1, xs = new Uint32Array(n), ys = new Uint32Array(n);
+      for (var i = 0; i < n; i++) { xs[i] = all[2 * i]; ys[i] = all[2 * i + 1]; }
+      cells = { xs: xs, ys: ys }; levels = {}; schedule();
+    }).catch(function (e) { setStats("Could not load map data: " + e.message); });
+  }
+  map.on("moveend", function () { var c = map.getCenter(); store("ex_view_r", JSON.stringify({ lat: c.lat, lon: c.lng, z: map.getZoom() })); });
+  load();
+})();
+</script>
+</body>
+</html>
