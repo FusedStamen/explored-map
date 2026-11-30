@@ -1,0 +1,21 @@
+# personal data and state - never commit
+data/
+site/
+inbox/
+inbox_json/
+done/
+venv/
+__pycache__/
+*.csv
+*.csv.gz
+*.gpx
+*.npy
+*.npz
+*.bin
+*.log
+receiver_token
+receiver_seen.txt
+places_state.json
+roads_manifest.json
+roads_report.txt
+.lock
