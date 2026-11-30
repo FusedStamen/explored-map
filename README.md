@@ -4,6 +4,8 @@ A self-hosted "explored" map built from your own wardrive logs. Your GPS tracks 
 
 It runs on a Raspberry Pi (tested on a Pi 5, Debian trixie, Python 3.13) and needs no cloud account beyond a free Cloudflare tunnel if you want to reach it from outside your home.
 
+![Explored map: green coverage snapped to roads](explored-map.png)
+
 Inspired by Biscuit's explored map and by Hedge's idea of seeing everywhere you have been.
 
 ## How it works
