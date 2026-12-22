@@ -41,14 +41,25 @@ Processed files move to `~/explored/done`. Nothing is deleted.
 | `explored_update.py` | Log parsing helpers used by `explored_roads.py` |
 | `index_roads.html` | The map page (Leaflet, one file) |
 | `explored_receiver.py` | Upload receiver for Biscuit's Custom Endpoint (standard library only) |
+| `explored_dates.py`, `dates.html` | Optional date page: month sliders, repeat coloring and a monthly chart |
+| `explored_cron.sh` | Optional: pause, resume or check the 10 minute cron line |
 
 ## Install on the Pi
 
-1. Put all five files in `~/explored/`.
+1. Put `explored_pi.sh`, `explored_roads.py`, `explored_update.py`, `index_roads.html` and `explored_receiver.py` in `~/explored/`.
 2. `bash ~/explored/explored_pi.sh setup` installs the Python packages, makes the folders and adds the 10 minute cron check.
 3. Serve the folder `~/docker/explored/site` (or change `SITE` at the top of `explored_pi.sh`) with any static web server **behind a login**. The map shows where you live and travel.
 4. Put your existing logs in `~/explored/inbox`. The first run downloads road data for the areas you drove, which can take a while. Each region is downloaded once and cached.
 5. After the first run, `bash ~/explored/explored_pi.sh places` builds the Places layer from your whole history.
+
+## Date page (optional)
+
+`/dates.html` shows your roads by month: From and To sliders, a "Show repeats" mode that colors each road by the number of months you drove it, and a Months chart of first-time and repeat distance.
+
+1. Copy `explored_dates.py` and `dates.html` to `~/explored/`.
+2. After the main map has been built, run `cd ~/explored && python3 explored_dates.py`. `python3 explored_dates.py status` shows progress.
+
+It does not update by itself. Run it again after new drives; it reads only new files. It only reads the main map's data.
 
 ## Receive drives from Biscuit
 
