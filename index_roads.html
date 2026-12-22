@@ -10,7 +10,8 @@
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
   html, body { height: 100%; margin: 0; background: #0b0f14; color: #d8e6df; font: 13px -apple-system, system-ui, sans-serif; }
-  #map { position: absolute; inset: 0; background: #0b0f14; }
+  html, body { overflow: hidden; overscroll-behavior: none; }
+  #map { position: absolute; inset: 0; background: #0b0f14; touch-action: none; }
   #cells, #roads, #places, #me { position: absolute; left: 0; top: 0; pointer-events: none; }
   #cells { z-index: 401; }
   #roads { z-index: 402; }
@@ -77,7 +78,7 @@
   L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" }).addTo(map);
   var bases = ["dark", "light", "none"], baseIdx = Math.max(0, bases.indexOf(store("ex_base") || "dark"));
   function applyBase() {
-    document.getElementById("map").className = "base-" + bases[baseIdx];
+    var cl = document.getElementById("map").classList; cl.remove("base-dark", "base-light", "base-none"); cl.add("base-" + bases[baseIdx]);
     document.getElementById("bBase").textContent = bases[baseIdx] === "dark" ? "Dark" : bases[baseIdx] === "light" ? "Light" : "No map";
   }
   applyBase();

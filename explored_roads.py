@@ -653,6 +653,23 @@ def load_geofabrik_index(data_dir):
     parents = {r["parent"] for r in regions if r.get("parent")}
     for r in regions:
         r["leaf"] = r["id"] not in parents
+    # A region is also composite (a union of other extracts, e.g. "US Midwest") when 3+ smaller regions sit inside its bbox.
+    # Matching tiles to those would pull a multi-GB file in addition to the state files, so they are never used.
+    for r in regions:
+        if not r["leaf"]:
+            continue
+        bs, bw, bn, be = r["bbox"]
+        inside = 0
+        for q in regions:
+            if q is r or q["area"] >= r["area"] * 0.6:
+                continue
+            qs, qw, qn, qe = q["bbox"]
+            if qs >= bs - 1e-6 and qw >= bw - 1e-6 and qn <= bn + 1e-6 and qe <= be + 1e-6:
+                inside += 1
+                if inside >= 3:
+                    break
+        if inside >= 3:
+            r["leaf"] = False
     if not regions:
         raise RuntimeError("could not read any regions from the Geofabrik list")
     return regions
@@ -733,7 +750,12 @@ def extract_tiles(pbf, needed, cache_dir, region_id="?", extra_old=None):
     """Read a region .osm.pbf once and write one tile file for each needed tile key. Ways are stored whole."""
     import osmium
     acc = {k: ([], [], [], []) for k in needed}        # refs, lats, lons, wstart per tile
-    fp = osmium.FileProcessor(pbf).with_locations().with_filter(osmium.filter.KeyFilter("highway"))
+    idx_file = None
+    if os.path.getsize(pbf) > 120 * 1024 * 1024:           # big file: keep the node-location index on disk, not in RAM
+        idx_file = pbf + ".nodeidx"
+        fp = osmium.FileProcessor(pbf).with_locations("sparse_file_array," + idx_file).with_filter(osmium.filter.KeyFilter("highway"))
+    else:
+        fp = osmium.FileProcessor(pbf).with_locations().with_filter(osmium.filter.KeyFilter("highway"))
     nways = 0
     t0 = time.time()
     for o in fp:
@@ -770,6 +792,12 @@ def extract_tiles(pbf, needed, cache_dir, region_id="?", extra_old=None):
         nways += 1
         if nways % 300000 == 0:
             log("    read %d ways (%.0f s)" % (nways, time.time() - t0))
+    del fp
+    if idx_file:
+        try:
+            os.remove(idx_file)
+        except OSError:
+            pass
     for k, a in acc.items():
         path = os.path.join(cache_dir, "t_%d_%d.npz" % k)
         refs, lats, lons = np.array(a[0], dtype=np.int64), np.array(a[1]), np.array(a[2])
@@ -823,6 +851,7 @@ class RegionProvider(OverpassProvider):
         wanted = [k for k, c in tile_counts.items() if c >= min_fixes]
         if self.regions is None:
             self.regions = load_geofabrik_index(self.data_dir)
+        self.composite_ids = {r["id"] for r in self.regions if not r.get("leaf", True)}
         touch = regions_touching(wanted, self.regions)
         primary = None
         self.old_prim = {}
@@ -841,6 +870,9 @@ class RegionProvider(OverpassProvider):
                 pr = primary.get(k)
                 have = [pr["id"]] if pr else []
                 self.old_prim[k] = list(have)
+            if have is not None and any(h in self.composite_ids for h in have):
+                saved_ok += 1                              # built earlier from a composite extract (complete for every state)
+                continue
             missing = [r for r in rs if have is None or r["id"] not in have]
             if not missing:
                 saved_ok += 1
